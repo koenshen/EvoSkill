@@ -67,9 +67,13 @@ def gateway_environment(workspace, model):
             "id": model, "tool_call": True, "limit": {"context": 0, "output": budget},
             "interleaved": {"field": "reasoning_content"},
         }
+    base_url = base_url.rstrip("/")
+    provider_options = {"baseURL": base_url}
+    if base_url == "http://39.108.87.179:18080/token/v1":
+        provider_options["headers"] = {"Host": "console.cfff.fudan.edu.cn"}
     provider = {
         "npm": "@ai-sdk/openai-compatible", "env": ["OPENAI_COMPATIBLE_API_KEY"],
-        "options": {"baseURL": base_url.rstrip("/")},
+        "options": provider_options,
         "models": models,
     }
     config = {
