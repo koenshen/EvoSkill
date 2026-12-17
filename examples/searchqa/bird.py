@@ -1,5 +1,7 @@
 """SQL extraction and execution accuracy for the fixed BIRD split."""
 
+import math
+import os
 import re
 import sqlite3
 import time
@@ -61,7 +63,20 @@ def _read_only(action, arg1, arg2, db, trigger):
     return sqlite3.SQLITE_OK
 
 
-def evaluate_sql(response: str, gold_sql: str, path: Path, timeout: float = 30.0) -> dict:
+def sql_timeout(timeout: float | None = None) -> float:
+    """Seconds shared by prediction and reference, including for held-out evaluation."""
+    value = os.getenv("BIRD_SQL_TIMEOUT", "30") if timeout is None else timeout
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError, OverflowError):
+        seconds = 0
+    if not math.isfinite(seconds) or seconds <= 0:
+        raise ValueError("BIRD_SQL_TIMEOUT must be a positive finite number of seconds")
+    return seconds
+
+
+def evaluate_sql(response: str, gold_sql: str, path: Path, timeout: float | None = None) -> dict:
+    timeout = sql_timeout(timeout)
     predicted_sql = extract_sql(response)
     result = {"predicted_sql": predicted_sql, "ex": 0, "exec_status": "error", "error": ""}
     if not predicted_sql:

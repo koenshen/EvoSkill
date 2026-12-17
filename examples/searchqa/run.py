@@ -15,7 +15,7 @@ from pathlib import Path
 EVOSKILL_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(EVOSKILL_ROOT))
 from examples.searchqa.benchmark import FIXED_SPLITS, format_question, load_splits, score_response
-from examples.searchqa.bird import DEFAULT_DB_ROOT, database_path, evaluate_sql
+from examples.searchqa.bird import DEFAULT_DB_ROOT, database_path, evaluate_sql, sql_timeout
 
 
 TASK = (
@@ -232,6 +232,8 @@ async def run(args, splits):
               f"dev_{metric}": result.best_score, "test": test_metrics}
     if benchmark != "searchqa":
         report["benchmark"] = benchmark
+    if is_bird:
+        report["bird_sql_timeout"] = sql_timeout()
     (out_dir / "test_summary.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))
 
@@ -263,6 +265,11 @@ def main():
         parser.error("--dev-early-stop is supported for SearchQA only")
     if not args.check_data and args.work_dir is None:
         parser.error("--work-dir is required for a run")
+    if args.benchmark == "bird":
+        try:
+            print(f"BIRD shared SQL timeout: {sql_timeout():g}s")
+        except ValueError as exc:
+            parser.error(str(exc))
     splits = load_splits(args.split_dir, args.benchmark)
     if args.benchmark == "bird":
         db_ids = {row["db_id"] for split in splits.values() for row in split}

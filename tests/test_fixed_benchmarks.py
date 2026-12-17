@@ -76,6 +76,31 @@ def test_sql_extraction_and_execution(database, tmp_path):
     assert evaluate_sql("SELECT 1", heavy, database, timeout=0.001)["exec_status"] == "timeout"
 
 
+def test_configurable_bird_deadline_shared_by_both_queries(database, monkeypatch):
+    from examples.searchqa import bird
+
+    heavy = "WITH RECURSIVE cnt(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM cnt WHERE x<200) SELECT sum(x) FROM cnt"
+    monkeypatch.delenv("BIRD_SQL_TIMEOUT", raising=False)
+    assert bird.sql_timeout() == 30
+    monkeypatch.setenv("BIRD_SQL_TIMEOUT", "300")
+    assert bird.sql_timeout() == 300
+    assert bird.sql_timeout(35) == 35
+    # Prediction is short. Only the reference reaches SQLite progress callbacks.
+    ticks = iter([0, 200, 301])
+    monkeypatch.setattr(bird, "time", SimpleNamespace(monotonic=lambda: next(ticks, 301)))
+    result = evaluate_sql("SELECT 1", heavy, database)
+    assert result["exec_status"] == "timeout" and result["error"] == "timeout after 300s (gold SQL)"
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "nan", "inf", "", "bad"])
+def test_invalid_bird_timeout_rejected_before_setup(monkeypatch, value):
+    monkeypatch.setenv("BIRD_SQL_TIMEOUT", value)
+    monkeypatch.setattr(sys, "argv", ["run.py", "--benchmark", "bird", "--check-data"])
+    monkeypatch.setattr(run, "load_splits", lambda *_: pytest.fail("unexpected dataset load"))
+    with pytest.raises(SystemExit):
+        run.main()
+
+
 def test_bird_test_denominator_includes_wrong_sql_and_agent_errors(database, tmp_path, monkeypatch):
     import src.evaluation
 
@@ -137,6 +162,7 @@ def test_full_run_selects_native_scorer_and_writes_test(task, tmp_path, database
     from src.loop.runner import LoopResult
     import src.evaluation
 
+    monkeypatch.setenv("BIRD_SQL_TIMEOUT", "300" if task == "bird" else "ignored")
     work = tmp_path / "work"
     splits = {k: [bird_row(k)] if task == "bird" else [
         {"id": k, "question": k + "?", "context": "alias", "answers": ["main", "alias"]}
@@ -171,6 +197,7 @@ def test_full_run_selects_native_scorer_and_writes_test(task, tmp_path, database
     row = json.loads((work / ".evoskill/test_results.jsonl").read_text())
     assert row["id"] == "test" and row["agent_ok"]
     if task == "bird":
+        assert report["bird_sql_timeout"] == 300
         assert report["test"] == {"n": 1, "ex": 1} and row["ex"] == row["hard"] == row["soft"] == 1
     else:
         assert report["test"] == {"n": 1, "em": 1, "f1": 1}

@@ -55,6 +55,10 @@ remain in the denominator. The optional mild dev gate below is specific to Searc
 python examples/searchqa/run.py --check-data
 ```
 
+For BIRD, set `BIRD_SQL_TIMEOUT=300` to use a 300-second shared limit per
+prediction and reference SQL pair for training, development and testing.
+The default is 30 seconds. The test summary includes `bird_sql_timeout`.
+
 The experiment command below uses the native Claude harness and its configured credentials.
 Choose a new work directory outside the source checkout. Git needs a configured author
 identity there for EvoSkill's candidate commits.
