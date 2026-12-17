@@ -178,7 +178,7 @@ async def evaluate_test(agent, rows, concurrency, out_dir, benchmark="searchqa",
 
 
 async def run(args, splits):
-    from src.cli.config import EvolutionConfig, HarnessConfig
+    from src.cli.config import HarnessConfig
     from src.harness import set_sdk
     harness = HarnessConfig()
     if args.model:
@@ -190,6 +190,15 @@ async def run(args, splits):
         harness.model = args.model or os.environ.get("OPENAI_COMPATIBLE_MODEL")
         server_env = gateway_environment(workspace, harness.model)
     set_sdk(harness.name)
+    if server_env and (directory := os.getenv("LLM_TRACE_DIR")):
+        from examples.searchqa.trace_gateway import traced_gateway
+        with traced_gateway(server_env, Path(directory)) as traced_env:
+            return await _run_benchmark(args, splits, harness, workspace, traced_env)
+    return await _run_benchmark(args, splits, harness, workspace, server_env)
+
+
+async def _run_benchmark(args, splits, harness, workspace, server_env):
+    from src.cli.config import EvolutionConfig
     from src.loop import LoopConfig, SelfImprovingLoop
     from src.loop.dev_gate import DevGate
     from src.registry import ProgramManager

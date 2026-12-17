@@ -91,6 +91,18 @@ deployment name, including embedded slashes. `--workers` overrides the dev/test
 concurrency. The base agent can load project skills and submit structured
 answers. Optimizers use the native profiles, tools and structured schemas.
 
+### Optional provider traces
+
+Set `LLM_TRACE_DIR` to a fresh absolute directory outside the Git work
+directory for each openai-compatible run. Leave it unset to connect directly.
+With tracing enabled, a per-run loopback relay records OpenCode Chat Completions
+in `target.jsonl` and `optimizer.jsonl`, including streamed content, tool calls,
+provider-supplied reasoning and usage when present. For structured answers,
+the relay retains the StructuredOutput arguments and copies any final answer
+into `response.final_answer`. The relay requires per-model headers and forwards
+the original request body without adding usage options.
+Treat these files as sensitive because they include prompts and model replies.
+
 ### Candidate dev early stopping
 
 Add `--dev-early-stop` to the original SearchQA command to opt in. The defaults are
