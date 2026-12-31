@@ -10,13 +10,15 @@ from __future__ import annotations
 import atexit
 import hashlib
 import json
+import logging
 import os
-import signal
 import socket
 import subprocess
+import threading
 import time
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
-from typing import Any, Callable, Type
+from typing import Any, BinaryIO, Callable, Type
 
 import httpx
 from pydantic import BaseModel, ValidationError
@@ -28,10 +30,10 @@ from ..provider_auth import (
 )
 
 # ── module-level state ────────────────────────────────────────────────
-_SERVER_PORTS: dict[str, int] = {}
-_SERVER_PIDS: dict[str, int] = {}
-_SPAWNED_THIS_RUN: set[str] = set()
+_SERVERS: dict[str, tuple[subprocess.Popen, int]] = {}
+_SERVER_LOCK = threading.RLock()
 _SKILL_VERSIONS: dict[str, bytes] = {}
+_logger = logging.getLogger(__name__)
 
 _TIMEOUT = 1800  # per-request HTTP timeout (30 min — opencode agents can take 15+ min on complex queries)
 
@@ -72,41 +74,53 @@ def _resolve_key(cwd: str | Path | None) -> str:
     return str(Path(cwd).resolve()) if cwd else ""
 
 
-def _kill_pid(pid: int) -> None:
-    try:
-        os.kill(pid, signal.SIGTERM)
-    except (ProcessLookupError, PermissionError):
+def _stop_process(proc: subprocess.Popen) -> None:
+    if proc.poll() is not None:
         return
-    for _ in range(10):
-        time.sleep(0.1)
-        try:
-            os.kill(pid, 0)
-        except ProcessLookupError:
-            return
     try:
-        os.kill(pid, signal.SIGKILL)
-    except Exception:
+        proc.terminate()
+        proc.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait()
+    except (ProcessLookupError, PermissionError):
         pass
 
 
 def shutdown_project_server(project_root: str | Path | None) -> None:
     key = _resolve_key(project_root)
-    pid = _SERVER_PIDS.pop(key, None)
-    if pid is not None:
-        _kill_pid(pid)
-    _SERVER_PORTS.pop(key, None)
-    _SPAWNED_THIS_RUN.discard(key)
-    _SKILL_VERSIONS.pop(key, None)
+    with _SERVER_LOCK:
+        server = _SERVERS.pop(key, None)
+        _SKILL_VERSIONS.pop(key, None)
+        if server is not None:
+            _stop_process(server[0])
 
 
 def shutdown_all_servers() -> None:
-    for key in list(set(_SERVER_PORTS) | set(_SERVER_PIDS) | set(_SPAWNED_THIS_RUN)):
-        shutdown_project_server(key)
+    with _SERVER_LOCK:
+        for key in list(_SERVERS):
+            shutdown_project_server(key)
 
 
-def _wait_for_port(port: int, timeout: float = 15) -> None:
+def _server_stderr(env: dict[str, str]) -> AbstractContextManager[BinaryIO | None]:
+    """Append across restarts, or inherit stderr (run.log for the tmux launcher)."""
+    directory = env.get("LLM_TRACE_DIR")
+    if directory:
+        path = Path(directory) / "opencode.stderr.log"
+        try:
+            path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+            return os.fdopen(os.open(path, flags, 0o600), "ab")
+        except OSError as exc:
+            _logger.warning("Cannot open OpenCode stderr log, inheriting stderr: %s", exc)
+    return nullcontext(None)
+
+
+def _wait_for_port(port: int, proc: subprocess.Popen, timeout: float = 15) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise ChildProcessError(f"OpenCode exited during startup (code {proc.returncode})")
         try:
             with socket.create_connection(("127.0.0.1", port), timeout=0.5):
                 return
@@ -119,6 +133,12 @@ def _ensure_server(options: dict[str, Any]) -> str:
 
     Servers are owned by this process and isolated by project.
     """
+    # Serialize only lifecycle operations. HTTP queries still run concurrently.
+    with _SERVER_LOCK:
+        return _ensure_server_locked(options)
+
+
+def _ensure_server_locked(options: dict[str, Any]) -> str:
     key = _resolve_key(options.get("cwd"))
     server_env = options.get("server_env")
     if server_env is not None:
@@ -132,10 +152,14 @@ def _ensure_server(options: dict[str, Any]) -> str:
             shutdown_project_server(key)
         _SKILL_VERSIONS[key] = version
 
-    if key in _SPAWNED_THIS_RUN:
-        port = _SERVER_PORTS.get(key)
-        if port is not None:
+    if key in _SERVERS:
+        proc, port = _SERVERS[key]
+        code = proc.poll()
+        if code is None:
             return f"http://127.0.0.1:{port}"
+        # Only discard a confirmed exit. A failed request may share a live server.
+        del _SERVERS[key]
+        _logger.warning("OpenCode PID %s exited (code %s), restarting for %s", proc.pid, code, key)
 
     port = _find_free_port()
     env = dict(os.environ)
@@ -144,20 +168,23 @@ def _ensure_server(options: dict[str, Any]) -> str:
     else:
         env.update(server_env)
 
-    proc = subprocess.Popen(
-        ["opencode", "serve", "--port", str(port), "--hostname", "127.0.0.1"],
-        cwd=options.get("cwd"),
-        env=env,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-        start_new_session=True,
-    )
+    with _server_stderr(env) as stderr:
+        proc = subprocess.Popen(
+            ["opencode", "serve", "--port", str(port), "--hostname", "127.0.0.1"],
+            cwd=options.get("cwd"),
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=stderr,
+            start_new_session=True,
+        )
 
-    _SERVER_PORTS[key] = port
-    _SERVER_PIDS[key] = proc.pid
-    _SPAWNED_THIS_RUN.add(key)
-    _wait_for_port(port)
-
+    try:
+        _wait_for_port(port, proc)
+    except BaseException:
+        # A startup interruption must not orphan the detached child.
+        _stop_process(proc)
+        raise
+    _SERVERS[key] = (proc, port)
     base_url = f"http://127.0.0.1:{port}"
     if server_env is None:
         _push_provider_auth(base_url)

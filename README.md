@@ -39,6 +39,14 @@ read -rsp 'LLM API key: ' OPENAI_COMPATIBLE_API_KEY; echo; export OPENAI_COMPATI
 
 Trace 可选，使用上述网关时建议开启。`TRACE=1` 让下方函数为每组单独设置 `LLM_TRACE_DIR`，设为 `TRACE=0` 可关闭。Trace 包括输入、回答和接口实际返回的推理内容与 token 用量，分享前请检查敏感信息。
 
+### OpenCode 服务退出与日志
+
+EvoSkill 在发起查询前检查当前工作目录的 OpenCode 子进程。子进程已经退出时，下一次查询或原有重试会启动新服务，沿用原模型、工具权限和网关配置。仍在运行的服务会继续复用。单次 HTTP 错误、限流或响应超时不会触发强制重启。技能文件变化时仍按原逻辑刷新服务。
+
+每次 Agent 调用默认最多尝试 3 次，两次重试前分别等待 30 秒和 60 秒。恢复服务不会增加尝试次数，也不会单独重放请求。如果 EvoSkill 主进程已经退出，需要另行启动新的运行。
+
+按下方命令启用 Trace 时，OpenCode 的标准错误会追加到 `$RESULT_DIR/traces/opencode.stderr.log`，同一运行内重启时保留之前的内容。未设置 `LLM_TRACE_DIR` 或无法打开日志时，标准错误随父进程输出，在下方 tmux 命令中进入 `run.log`。分享诊断日志前请检查其中的敏感信息。
+
 ## 3. 定义启动命令
 
 在当前终端复制一次下方代码。它只定义 `run_evoskill`，第 4 步才会启动实验。[examples/searchqa/run.py](examples/searchqa/run.py) 先用 `--check-data` 核对固定数据和所需数据库。工作目录由程序新建。数据和代理配置详见[运行说明](examples/searchqa/README.md)。
