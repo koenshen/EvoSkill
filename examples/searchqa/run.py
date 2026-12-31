@@ -51,6 +51,65 @@ def initialize_workspace(path, benchmark="searchqa"):
         subprocess.run(["git", *args], cwd=path, check=True)
 
 
+def check_resume(source, benchmark, dev_early_stop=False):
+    """Validate a fixed-split checkpoint without modifying the source or starting an agent."""
+    from src.cli.config import EvolutionConfig
+    from src.registry import ProgramManager
+
+    state = source / ".evoskill"
+    if not (source / ".git").is_dir() or not (state / "loop_checkpoint.json").is_file():
+        raise ValueError("--resume-from needs a workspace with Git history and loop_checkpoint.json")
+    if (state / "train_result.json").exists():
+        raise ValueError("Source training already finished")
+    if (state / "dev_evaluations.json").is_file() != dev_early_stop:
+        raise ValueError("Dev early-stop mode differs from the source workspace")
+    title = subprocess.check_output(["git", "log", "-1", "--format=%s", "main"], cwd=source, text=True)
+    if title.strip() != f"Initialize EvoSkill {benchmark} run":
+        raise ValueError("Source workspace benchmark mismatch")
+    checkpoint = json.loads((state / "loop_checkpoint.json").read_text(encoding="utf-8"))
+    step = checkpoint.get("iteration")
+    streak = checkpoint.get("no_improvement_count", 0)
+    if (type(step) is not int or not 1 <= step <= EvolutionConfig().iterations
+            or checkpoint.get("category_offset") != step
+            or checkpoint.get("per_cat_offset") != {"default": step * 2}
+            or type(streak) is not int or not 0 <= streak <= step):
+        raise ValueError("Invalid fixed-split iteration or sampling offsets")
+    manager = ProgramManager(cwd=source)
+    scores = manager.get_frontier_with_scores()
+    if not scores or len(scores) != len(manager.get_frontier()):
+        raise ValueError("Missing frontier branches or scores")
+    for name in manager.list_programs():
+        if name.startswith("iter-") and int(name.rsplit("-", 1)[1]) > step:
+            raise ValueError("Source contains a candidate newer than its checkpoint")
+    following = f"iteration {step + 1}" if step < EvolutionConfig().iterations else "test"
+    print(f"Checkpoint {step}, next {following}, best {scores[0]}", flush=True)
+
+
+def restore_workspace(source, workspace):
+    """Copy committed programs and loop state into a fresh, independent workspace."""
+    if workspace.is_relative_to(source):
+        raise ValueError("The new workspace must be outside the source workspace")
+    trace = os.getenv("LLM_TRACE_DIR")
+    if trace and (Path(trace).resolve().is_relative_to(source)
+                  or Path(trace).resolve() == source.parent / "traces"):
+        raise ValueError("Use a fresh LLM_TRACE_DIR for the resumed run")
+    workspace.mkdir(parents=True, exist_ok=False)
+    subprocess.run(["git", "init", "-q", "-b", "resume"], cwd=workspace, check=True)
+    subprocess.run(["git", "fetch", "-q", "--no-tags", str(source),
+                    "refs/heads/main:refs/heads/main", "refs/heads/program/*:refs/heads/program/*",
+                    "refs/tags/frontier/*:refs/tags/frontier/*"], cwd=workspace, check=True)
+    subprocess.run(["git", "checkout", "-q", "main"], cwd=workspace, check=True)
+    state = workspace / ".evoskill"
+    state.mkdir(exist_ok=True)
+    for name in ("loop_checkpoint.json", "feedback_history.md", "dev_evaluations.json"):
+        src = source / ".evoskill" / name
+        if src.is_file():
+            shutil.copyfile(src, state / name)
+    cache = source / ".cache" / "runs"
+    if cache.is_dir():
+        shutil.copytree(cache, workspace / ".cache" / "runs")
+
+
 def gateway_environment(workspace, model):
     """Configure the existing OpenCode harness inside this run's workspace."""
     base_url = os.environ.get("OPENAI_COMPATIBLE_BASE_URL")
@@ -95,7 +154,7 @@ def gateway_environment(workspace, model):
     }
 
 
-def make_agents(workspace, harness, server_env=None, task=TASK):
+def make_agents(workspace, harness, server_env=None, task=TASK, skill_proposer_timeout=None):
     from src.agent_profiles.base_agent.base_agent import make_base_agent_options_from_task
     from src.agent_profiles.prompt_generator.prompt_generator import make_prompt_generator_options
     from src.agent_profiles.prompt_proposer.prompt_proposer import make_prompt_proposer_options
@@ -125,15 +184,18 @@ def make_agents(workspace, harness, server_env=None, task=TASK):
         return {**options, "server_env": server_env, "provider_id": "evoskill",
                 "model_id": role, "model": harness.model, "tools": tools}
 
-    def optimizer(factory, schema):
+    def optimizer(factory, schema, timeout=None):
         options = factory(**kwargs)
         if server_env is not None:
             options = gateway_options(options, "optimizer", options["tools"])
-        return Agent(options, schema, **agent_kwargs)
+            if timeout is not None:
+                options["message_timeout"] = timeout + 60
+        settings = agent_kwargs if timeout is None else {**agent_kwargs, "timeout_seconds": timeout}
+        return Agent(options, schema, **settings)
 
     return LoopAgents(
         base=Agent(answer_options, AgentResponse, **agent_kwargs),
-        skill_proposer=optimizer(make_skill_proposer_options, SkillProposerResponse),
+        skill_proposer=optimizer(make_skill_proposer_options, SkillProposerResponse, skill_proposer_timeout),
         skill_generator=optimizer(make_skill_generator_options, ToolGeneratorResponse),
         prompt_proposer=optimizer(make_prompt_proposer_options, PromptProposerResponse),
         prompt_generator=optimizer(make_prompt_generator_options, PromptGeneratorResponse),
@@ -213,9 +275,14 @@ async def _run_benchmark(args, splits, harness, workspace, server_env):
     benchmark = args.benchmark
     db_root = args.db_root
     is_bird = benchmark == "bird"
-    initialize_workspace(workspace, benchmark)
+    source = getattr(args, "resume_from", None)
+    if source is None:
+        initialize_workspace(workspace, benchmark)
+    else:
+        restore_workspace(source, workspace)
     manager = ProgramManager(cwd=workspace)
-    agents = make_agents(workspace, harness, server_env, BIRD_TASK if is_bird else TASK)
+    agents = make_agents(workspace, harness, server_env, BIRD_TASK if is_bird else TASK,
+                         getattr(args, "skill_proposer_timeout", None))
     train = {"default": encode_items(splits["train"], benchmark)}
     dev = [(question, gold, "default") for question, gold in encode_items(splits["val"], benchmark)]
 
@@ -231,7 +298,7 @@ async def _run_benchmark(args, splits, harness, workspace, server_env):
     loop = SelfImprovingLoop(config, agents, manager, train, dev, scorer=score,
                              task_constraints=BIRD_CONSTRAINTS if is_bird else CONSTRAINTS,
                              normalize_training_answers=not is_bird, dev_gate=dev_gate)
-    result = await loop.run()
+    result = await loop.run(resume_checkpoint=source is not None)
     out_dir = workspace / ".evoskill"
     (out_dir / "train_result.json").write_text(json.dumps(asdict(result), indent=2) + "\n")
     manager.switch_to(result.best_program)
@@ -251,6 +318,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--benchmark", choices=FIXED_SPLITS, default="searchqa")
     parser.add_argument("--work-dir", type=Path, help="New directory for the isolated run")
+    parser.add_argument("--resume-from", type=Path, help="Previous workspace to resume in a new --work-dir")
+    parser.add_argument("--skill-proposer-timeout", type=int, help="Seconds per skill proposal attempt (default 1200)")
     parser.add_argument("--split-dir", type=Path, help="Directory of existing fixed splits for the selected benchmark")
     parser.add_argument("--db-root", type=Path, default=Path(os.getenv("BIRD_DB_ROOT", DEFAULT_DB_ROOT)),
                         help="BIRD database root containing <db_id>/<db_id>.sqlite")
@@ -266,6 +335,8 @@ def main():
     parser.add_argument("--dev-batch-size", type=int, default=4,
                         help="New dev items submitted before checking the rejection bound")
     args = parser.parse_args()
+    if args.skill_proposer_timeout is not None and args.skill_proposer_timeout < 1:
+        parser.error("--skill-proposer-timeout must be positive")
     if args.workers is not None and args.workers < 1:
         parser.error("--workers must be positive")
     if args.dev_batch_size < 1:
@@ -286,6 +357,12 @@ def main():
             path = database_path(args.db_root, db_id)
             if not path.is_file():
                 parser.error(f"BIRD database not found: {path}")
+    if args.resume_from is not None:
+        args.resume_from = args.resume_from.expanduser().resolve()
+        try:
+            check_resume(args.resume_from, args.benchmark, args.dev_early_stop)
+        except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+            parser.error(str(exc))
     if args.check_data:
         print(" ".join(f"{name}={len(rows)}" for name, rows in splits.items()))
         return

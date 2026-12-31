@@ -244,7 +244,11 @@ async def execute_query(options: dict[str, Any], query: str) -> list[Any]:
         if options.get("format"):
             body["format"] = options["format"]
 
-        r = await client.post(f"/session/{session_id}/message", json=body)
+        # Only an explicitly extended proposal needs a longer local HTTP read.
+        message_options = {}
+        if options.get("message_timeout", 0) > _TIMEOUT:
+            message_options["timeout"] = httpx.Timeout(_TIMEOUT, read=options["message_timeout"])
+        r = await client.post(f"/session/{session_id}/message", json=body, **message_options)
         r.raise_for_status()
         chat_info = r.json()
 

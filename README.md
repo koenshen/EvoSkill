@@ -129,3 +129,27 @@ run_evoskill searchqa 1
 | `workspace/.evoskill/train_result.json` | 训练过程与最佳候选 |
 | `workspace/.evoskill/test_summary.json` | 最佳候选、dev 分数和 `test` 指标 |
 | `workspace/.evoskill/test_results.jsonl` | test 逐题结果 |
+
+## 5. 从现有工作区恢复固定基准实验
+
+`examples/searchqa/run.py` 支持以下两个独立参数。省略时仍从头运行，Agent 单次尝试默认 1200 秒。
+
+- `--skill-proposer-timeout 3600` 只将技能提案的单次时限延长到 3600 秒。对应 OpenCode 本地消息的 HTTP 读取上限为 3660 秒。答题、生成技能、Dev、Test、单次上游模型调用的时限和重试次数均保持原值。
+- `--resume-from` 指向已停止实验的 `workspace`。程序在全新的 `--work-dir` 中恢复采样位置、Git 候选分支及分数、反馈和 Dev 缓存，跳过初始 Dev。旧 OpenCode 会话、日志和未完成的提案均不会复制。
+
+TriviaQA 每轮依次取两题。第 4 轮断点的采样偏移为 8，恢复后从第 5 轮的第 9、10 题开始，最多运行到第 7 轮，再对最佳候选执行完整 Test。旧版遇到全对的轮次可能没有保存进度，以断点文件为准。新版全对时也会保存。旧断点缺少连续未提升轮数时按 0 处理。
+
+在 EvoSkill 仓库内设置 `OLD_RESULT_DIR` 为原实验的结果目录，`SPLIT` 为相同的 TriviaQA 划分目录。以下命令只检查数据、断点和候选，无需 API 密钥。
+
+```bash
+python -Bu examples/searchqa/run.py --benchmark triviaqa --split-dir "$SPLIT" \
+  --resume-from "$OLD_RESULT_DIR/workspace" --check-data
+```
+
+正式恢复时，沿用原模型、网关、输出上限、并发和 Dev 策略，并使用新的结果目录和 Trace 目录。仅在本次续跑时，给第 3 节启动函数的 `cmd` 数组追加以下参数，放在 `tmux` 命令之前。
+
+```bash
+cmd+=(--resume-from "$OLD_RESULT_DIR/workspace" --skill-proposer-timeout 3600)
+```
+
+来源需保留实验工作区的 Git 历史、`frontier/*` 标签和 `.evoskill/loop_checkpoint.json`。如有晚于断点的未完成候选，程序会拒绝恢复。旧段只统计截至断点的有效用量，新段单独保存 Trace。

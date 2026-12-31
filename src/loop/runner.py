@@ -175,6 +175,7 @@ class SelfImprovingLoop:
         self._iteration_offset = 0
 
         # Checkpoint file for exact resume
+        self._saved_no_improvement = 0
         self._checkpoint_path = self._project_root / ".evoskill" / "loop_checkpoint.json"
 
         # Cost tracking
@@ -186,19 +187,23 @@ class SelfImprovingLoop:
         if self.on_event is not None:
             self.on_event(event, data)
 
-    def _save_checkpoint(self, iteration: int) -> None:
+    def _save_checkpoint(self, iteration: int, no_improvement_count: int = 0) -> None:
         """Save sampling state for exact resume.
 
         Args:
             iteration: The iteration number just completed.
+            no_improvement_count: Consecutive unsuccessful proposals so far.
         """
         checkpoint = {
             "iteration": iteration,
+            "no_improvement_count": no_improvement_count,
             "category_offset": self._category_offset,
             "per_cat_offset": self._per_cat_offset,
         }
         self._checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-        self._checkpoint_path.write_text(json.dumps(checkpoint, indent=2))
+        tmp = self._checkpoint_path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(checkpoint, indent=2))
+        tmp.replace(self._checkpoint_path)
 
     def _load_checkpoint(self) -> int | None:
         """Load checkpoint if exists.
@@ -212,6 +217,7 @@ class SelfImprovingLoop:
             checkpoint = json.loads(self._checkpoint_path.read_text())
             self._category_offset = checkpoint["category_offset"]
             self._per_cat_offset = checkpoint["per_cat_offset"]
+            self._saved_no_improvement = checkpoint.get("no_improvement_count", 0)
             return checkpoint["iteration"]
         except (json.JSONDecodeError, KeyError) as e:
             _log("WARN", f"Invalid checkpoint file, ignoring: {e}")
@@ -222,17 +228,21 @@ class SelfImprovingLoop:
         if self._checkpoint_path.exists():
             self._checkpoint_path.unlink()
 
-    async def run(self) -> LoopResult:
+    async def run(self, *, resume_checkpoint: bool = False) -> LoopResult:
         """Run the full self-improving loop.
+
+        resume_checkpoint keeps absolute iteration numbers within max_iterations.
+        The generic CLI's continue_mode retains its additional iteration budget.
 
         Returns:
             LoopResult with frontier, best program, and iteration count.
         """
         # 0. Handle continue mode and feedback reset
         resume_iteration: int | None = None
+        continuing = self.config.continue_mode or resume_checkpoint
         if self.dev_gate is not None:
-            self.dev_gate.start(resume=self.config.continue_mode)
-        if not self.config.continue_mode:
+            self.dev_gate.start(resume=continuing)
+        if not continuing:
             # Start fresh: reset feedback if configured
             if self.config.reset_feedback and self._feedback_path.exists():
                 self._feedback_path.unlink()
@@ -240,10 +250,12 @@ class SelfImprovingLoop:
             # Delete any existing checkpoint on fresh start
             self._delete_checkpoint()
         else:
-            # Continue mode: keep feedback, find highest iteration number
-            self._iteration_offset = self._get_highest_iteration()
+            # Fixed benchmarks resume within the original budget, not an additional block.
+            self._iteration_offset = 0 if resume_checkpoint else self._get_highest_iteration()
             # Try to load checkpoint for exact sampling state resume
             resume_iteration = self._load_checkpoint()
+            if resume_checkpoint and (resume_iteration is None or not self.manager.get_frontier_with_scores()):
+                raise ValueError("Cannot restore checkpoint or frontier")
             if resume_iteration is not None:
                 _log("CONTINUE", f"Resuming from iteration {resume_iteration} with exact sampling state")
             else:
@@ -253,7 +265,7 @@ class SelfImprovingLoop:
         categories = sorted(self.train_pools.keys())
 
         # 1. Create and evaluate base program if needed (skip in continue mode with existing frontier)
-        if self.config.continue_mode and self.manager.get_frontier():
+        if continuing and self.manager.get_frontier():
             # Continue mode: use existing frontier, switch to best program
             best = self._select_parent()
             self.manager.switch_to(best)
@@ -263,7 +275,7 @@ class SelfImprovingLoop:
             await self._ensure_base_program()
 
         # 2. Main loop
-        no_improvement_count = 0
+        no_improvement_count = self._saved_no_improvement if resume_checkpoint else 0
         iteration_count = 0
         n_cats = len(categories)
 
@@ -334,6 +346,7 @@ class SelfImprovingLoop:
             # Always propose if any failures exist
             if len(failures) == 0:
                 _log("", f"  -> All samples passed, no proposal needed")
+                self._save_checkpoint(actual_iteration, no_improvement_count)
                 continue
 
             _log("", f"  -> {len(failures)} failure(s), proposing improvement...")
@@ -426,7 +439,7 @@ class SelfImprovingLoop:
             _log("COST", f"Iter {iteration_count} cost: ${self._iter_cost:.4f} | Running total: ${self._total_cost:.4f}")
 
             # Save checkpoint at end of each successful iteration
-            self._save_checkpoint(actual_iteration)
+            self._save_checkpoint(actual_iteration, no_improvement_count)
 
         # 3. Return results
         frontier = self.manager.get_frontier_with_scores()
